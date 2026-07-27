@@ -45,7 +45,14 @@ library(geodata)
 library(viridis)
 library(ggthemes)
 library(sp)
-library(rgeos)
+# rgeos fue retirado de CRAN en 2023 y ya no compila contra sp/GEOS actuales.
+# gBuffer() es la unica funcion de rgeos usada en este archivo (modulo Connectivity);
+# se reimplementa aqui con sf, que ya se carga mas abajo.
+gBuffer <- function(spgeom, width, byid = FALSE, ...) {
+  sf_obj <- sf::st_as_sf(spgeom)
+  buffered <- sf::st_buffer(sf_obj, dist = width)
+  sf::as_Spatial(buffered)
+}
 library(gdistance)
 library(foreach)
 library(doParallel)

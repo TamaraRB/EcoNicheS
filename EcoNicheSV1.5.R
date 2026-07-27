@@ -32,6 +32,7 @@ library(CoordinateCleaner)
 library(dplyr)
 library(ggplot2)
 library(rgbif)
+library(rvertnet)
 library(sf)
 library(rnaturalearthdata)
 library(spThin)
@@ -450,8 +451,13 @@ ui <- dashboardPage(
                                numericInput("study_long", "Maximum longitude (X)", value=180)
                              ), #conditional panel
                              conditionalPanel(
-                               condition = "input.geographicfilter.indexOf('Filter by country') !== -1", 
+                               condition = "input.geographicfilter.indexOf('Filter by country') !== -1",
                                uiOutput("country_select")
+                             ),
+                             checkboxInput("vertnet_corroborate", div("Corroborate with VertNet", tags$i(class = "fas fa-question-circle", "data-toggle" = "tooltip", "title" = "Checks each filtered record against an independent database (VertNet) to see if there is a nearby record of the same species.")), value = TRUE),
+                             conditionalPanel(
+                               condition = "input.vertnet_corroborate == true",
+                               numericInput("vertnet_radius", div("VertNet search radius (km)", tags$i(class = "fas fa-question-circle", "data-toggle" = "tooltip", "title" = "Maximum distance to consider a VertNet record as corroborating a GBIF record.")), value = 50)
                              ),
                              actionButton("Remove_l_p_r", "Filter occurrences")
                            ) #gbif y uotput
@@ -470,11 +476,13 @@ ui <- dashboardPage(
                              plotOutput("plotflag_output"),
                              plotOutput("plot_remove"),
                              dataTableOutput("Countryr_R"),
-                             tableOutput("Year_R")
-                             
-                             
-                             
-                             
+                             tableOutput("Year_R"),
+                             uiOutput("vertnet_summary"),
+                             dataTableOutput("vertnet_table")
+
+
+
+
                            )#mainp creo que este es box
                          ) #box y este column 
                   ) #column
@@ -1349,8 +1357,60 @@ ui <- dashboardPage(
 # Server logic CORREGIDO
 # ====================================
 
+# --- Modulo de corroboracion cruzada GBIF vs VertNet ---
+# Contrasta cada registro filtrado de GBIF contra VertNet: si existe un
+# registro independiente de la misma especie a <= radius_km, se marca como
+# corroborado. La API de VertNet es intermitente, asi que una falla de
+# conexion se distingue de "sin coincidencia" en vez de tratarse como lo mismo.
+haversine_km <- function(lat1, lon1, lat2, lon2) {
+  R <- 6371
+  rad <- pi / 180
+  dlat <- (lat2 - lat1) * rad
+  dlon <- (lon2 - lon1) * rad
+  a <- sin(dlat / 2)^2 + cos(lat1 * rad) * cos(lat2 * rad) * sin(dlon / 2)^2
+  2 * R * asin(pmin(1, sqrt(a)))
+}
 
-  
+vertnet_corroborate <- function(species_name, occ_df, radius_km = 50) {
+  status <- rep(NA_character_, nrow(occ_df))
+
+  vn <- tryCatch(
+    rvertnet::searchbyterm(scientificname = species_name, limit = 5000, messages = FALSE),
+    error = function(e) NULL
+  )
+
+  if (is.null(vn) || is.null(vn$data) || nrow(vn$data) == 0) {
+    status[] <- if (is.null(vn)) "VertNet no disponible" else "Sin registros en VertNet"
+    return(list(status = status, n_vertnet = 0))
+  }
+
+  vd <- vn$data
+  latcol <- grep("^decimallat", colnames(vd), ignore.case = TRUE, value = TRUE)[1]
+  loncol <- grep("^decimallon", colnames(vd), ignore.case = TRUE, value = TRUE)[1]
+
+  if (is.na(latcol) || is.na(loncol)) {
+    status[] <- "Sin coordenadas utilizables en VertNet"
+    return(list(status = status, n_vertnet = nrow(vd)))
+  }
+
+  vd[[latcol]] <- as.numeric(vd[[latcol]])
+  vd[[loncol]] <- as.numeric(vd[[loncol]])
+  vd <- vd[!is.na(vd[[latcol]]) & !is.na(vd[[loncol]]), ]
+
+  if (nrow(vd) == 0) {
+    status[] <- "Sin coordenadas utilizables en VertNet"
+    return(list(status = status, n_vertnet = 0))
+  }
+
+  for (i in seq_len(nrow(occ_df))) {
+    d <- haversine_km(occ_df$decimalLatitude[i], occ_df$decimalLongitude[i],
+                       vd[[latcol]], vd[[loncol]])
+    status[i] <- if (min(d) <= radius_km) "Corroborado" else "Sin coincidencia cercana"
+  }
+
+  list(status = status, n_vertnet = nrow(vd))
+}
+
   server <- function(input, output, session) {
   
   # ✅ Variables reactivas bien definidas
@@ -2254,8 +2314,17 @@ ui <- dashboardPage(
             # aqui termina progress
             ###################ahora aqui lo puse
             observeEvent(input$Remove_l_p_r, {
-              
-              
+
+              if (is.null(input$geographicfilter) || length(input$geographicfilter) == 0) {
+                showModal(
+                  modalDialog(
+                    title = "Error",
+                    "You need to select a geographic filter type ('Filter by country' or 'Filter by latitude and longitude') before filtering occurrences."
+                  )
+                )
+                return()
+              }
+
               #100 km
               dat_cl_uncertanity <- dat_cl %>%
                 filter(coordinateUncertaintyInMeters / 1000 <= input$km | is.na(coordinateUncertaintyInMeters))
@@ -2324,11 +2393,39 @@ ui <- dashboardPage(
               fil_cle_ocu <- paste0("Filtered and cleaned occurrences_", input$species_name, input$km, input$Year_Y, "_", timestampe, ".csv")         
               observe ({write.csv(dat_cl_bof_ic_y_f_fin, file =fil_cle_da, row.names = FALSE)})
               observe ({write.csv(c_f_coordinates, file =fil_cle_ocu, row.names = FALSE)})
-              
+
+              if (isTRUE(input$vertnet_corroborate) && nrow(dat_cl_bof_ic_y_f_fin) > 0) {
+                withProgress(message = 'Corroborating with VertNet...', value = 0.3, {
+                  vn_result <- vertnet_corroborate(input$species_name, dat_cl_bof_ic_y_f_fin,
+                                                    radius_km = input$vertnet_radius)
+                  incProgress(0.7)
+                })
+
+                dat_cl_bof_ic_y_f_fin$VertNet_status <- vn_result$status
+
+                n_total <- nrow(dat_cl_bof_ic_y_f_fin)
+                n_corrob <- sum(vn_result$status == "Corroborado")
+
+                output$vertnet_summary <- renderUI({
+                  div(strong(paste0(n_corrob, " of ", n_total, " records corroborated by VertNet ",
+                                     "(", vn_result$n_vertnet, " VertNet records found for this species)")))
+                })
+
+                output$vertnet_table <- DT::renderDataTable({
+                  DT::datatable(
+                    dat_cl_bof_ic_y_f_fin[, c("species", "decimalLongitude", "decimalLatitude", "VertNet_status")],
+                    options = list(pageLength = 5)
+                  )
+                })
+
+                vertnet_file <- paste0("VertNet corroboration_", input$species_name, "_", timestampe, ".csv")
+                observe({write.csv(dat_cl_bof_ic_y_f_fin, file = vertnet_file, row.names = FALSE)})
+              }
+
               showModal(modalDialog(
                 title = "Success",
                 "Database created successfully!"
-              ))      
+              ))
               
               
             })
