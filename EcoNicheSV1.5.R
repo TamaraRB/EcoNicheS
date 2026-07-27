@@ -459,6 +459,7 @@ ui <- dashboardPage(
                                condition = "input.vertnet_corroborate == true",
                                numericInput("vertnet_radius", div("VertNet search radius (km)", tags$i(class = "fas fa-question-circle", "data-toggle" = "tooltip", "title" = "Maximum distance to consider a VertNet record as corroborating a GBIF record.")), value = 50)
                              ),
+                             checkboxInput("climate_check", div("Check biological plausibility (WorldClim)", tags$i(class = "fas fa-question-circle", "data-toggle" = "tooltip", "title" = "Flags records whose climate (temperature, precipitation) is atypical compared to the rest of the sample. Downloads global WorldClim data (~48MB) the first time it runs.")), value = TRUE),
                              actionButton("Remove_l_p_r", "Filter occurrences")
                            ) #gbif y uotput
                            
@@ -472,13 +473,16 @@ ui <- dashboardPage(
                            leafletOutput("wmPlotleaf"),
                            plotOutput("wmPlot"),
                            conditionalPanel(
-                             condition = "output.wmPlot !== undefined && output.wmPlot !== null", 
+                             condition = "output.wmPlot !== undefined && output.wmPlot !== null",
+                             uiOutput("cleaning_summary_text"),
                              plotOutput("plotflag_output"),
                              plotOutput("plot_remove"),
                              dataTableOutput("Countryr_R"),
                              tableOutput("Year_R"),
                              uiOutput("vertnet_summary"),
-                             dataTableOutput("vertnet_table")
+                             dataTableOutput("vertnet_table"),
+                             uiOutput("climate_summary"),
+                             dataTableOutput("climate_table")
 
 
 
@@ -1411,6 +1415,139 @@ vertnet_corroborate <- function(species_name, occ_df, radius_km = 50) {
   list(status = status, n_vertnet = nrow(vd))
 }
 
+# --- Modulo de plausibilidad biologica/climatica ---
+# Descarga bioclimaticas globales de WorldClim y marca como "Atypical"
+# cualquier registro cuyo clima se salga del rango tipico observado en la
+# propia muestra de la especie (regla de Tukey, 1.5*IQR). No usa un LLM:
+# es deteccion de outliers climaticos, transparente y reproducible.
+climate_plausibility <- function(occ_df, res = 10, min_n = 5) {
+  n <- nrow(occ_df)
+  if (n < min_n) {
+    return(list(status = rep("Muestra insuficiente", n), detail = rep("", n)))
+  }
+
+  bio <- tryCatch(
+    geodata::worldclim_global(var = "bio", res = res,
+                               path = file.path(getwd(), "geodata_cache")),
+    error = function(e) NULL
+  )
+  if (is.null(bio)) {
+    return(list(status = rep("Clima no disponible", n), detail = rep("", n)))
+  }
+
+  var_idx <- c(1, 5, 6, 12)
+  labels <- c("Annual Mean Temperature (C)", "Max Temperature Warmest Month (C)",
+              "Min Temperature Coldest Month (C)", "Annual Precipitation (mm)")
+
+  pts <- occ_df[, c("decimalLongitude", "decimalLatitude")]
+  vals <- terra::extract(bio[[var_idx]], pts)[, -1, drop = FALSE]
+  colnames(vals) <- labels
+
+  bounds <- lapply(vals, function(x) {
+    q <- stats::quantile(x, probs = c(0.25, 0.75), na.rm = TRUE)
+    iqr <- q[2] - q[1]
+    c(lower = unname(q[1] - 1.5 * iqr), upper = unname(q[2] + 1.5 * iqr))
+  })
+
+  status <- character(n)
+  detail <- character(n)
+  for (i in seq_len(n)) {
+    reasons <- character(0)
+    for (v in labels) {
+      x <- vals[i, v]
+      if (is.na(x)) next
+      b <- bounds[[v]]
+      if (x < b["lower"] || x > b["upper"]) {
+        reasons <- c(reasons, sprintf("%s = %.1f (typical %.1f to %.1f)", v, x, b["lower"], b["upper"]))
+      }
+    }
+    if (length(reasons) == 0) {
+      status[i] <- "Typical"
+    } else {
+      status[i] <- "Atypical"
+      detail[i] <- paste(reasons, collapse = "; ")
+    }
+  }
+
+  list(status = status, detail = detail)
+}
+
+# --- Resumen en lenguaje natural de la limpieza de ocurrencias ---
+# Traduce los conteos de CoordinateCleaner y de vertnet_corroborate a un
+# parrafo legible para el reporte, sin depender de un LLM externo.
+summarize_cleaning_report <- function(species_name, n_raw, sumflag, vn = NULL, clim = NULL) {
+  reasons <- c(
+    .val = "invalid coordinates",
+    .equ = "identical latitude/longitude values",
+    .zer = "coordinates at zero",
+    .cap = "coordinates matching a country capital",
+    .cen = "coordinates matching a country centroid",
+    .con = "coordinates outside the stated country"
+  )
+
+  n_flagged <- unname(sumflag[".summary"])
+  n_clean <- n_raw - n_flagged
+
+  reason_counts <- sumflag[names(reasons)]
+  reason_counts <- reason_counts[!is.na(reason_counts) & reason_counts > 0]
+  reason_text <- if (length(reason_counts) == 0) {
+    "No coordinate quality issues were detected."
+  } else {
+    parts <- paste0(reason_counts, " for ", reasons[names(reason_counts)])
+    paste0("The most common issues were: ", paste(parts, collapse = "; "), ".")
+  }
+
+  base <- sprintf(
+    paste0("Of %d records retrieved from GBIF for %s, %d (%.0f%%) passed automated ",
+           "coordinate quality checks and %d were flagged as unreliable. %s"),
+    n_raw, species_name, n_clean, 100 * n_clean / n_raw, n_flagged, reason_text
+  )
+
+  if (!is.null(vn) && vn$n_total > 0) {
+    n_corrob <- sum(vn$status == "Corroborado")
+    n_nomatch <- sum(vn$status == "Sin coincidencia cercana")
+    n_unavail <- vn$n_total - n_corrob - n_nomatch
+
+    if (n_corrob + n_nomatch == 0) {
+      vn_text <- paste("VertNet cross-corroboration could not be completed for any record",
+                        "in this session (service unavailable or no records for this species).")
+    } else {
+      share <- n_corrob / (n_corrob + n_nomatch)
+      confidence <- if (share >= 0.7) "high" else if (share >= 0.3) "moderate" else "low"
+      vn_text <- sprintf(
+        paste0("Of the final filtered dataset, %d of %d records were independently ",
+               "corroborated by a nearby VertNet record (%d had no nearby match%s). ",
+               "Overall confidence in this dataset is %s."),
+        n_corrob, n_corrob + n_nomatch, n_nomatch,
+        if (n_unavail > 0) sprintf("; %d could not be checked", n_unavail) else "",
+        confidence
+      )
+    }
+    base <- paste(base, vn_text)
+  }
+
+  if (!is.null(clim)) {
+    n_typical <- sum(clim$status == "Typical")
+    n_atypical <- sum(clim$status == "Atypical")
+    n_checked <- n_typical + n_atypical
+
+    clim_text <- if (n_checked == 0) {
+      "Climatic plausibility could not be assessed (WorldClim data unavailable or sample too small)."
+    } else if (n_atypical == 0) {
+      "All records fall within the typical climatic range observed for this sample."
+    } else {
+      sprintf(
+        paste0("%d of %d records have a temperature or precipitation atypical for the rest ",
+               "of the sample and may warrant manual review before forensic use."),
+        n_atypical, n_checked
+      )
+    }
+    base <- paste(base, clim_text)
+  }
+
+  base
+}
+
   server <- function(input, output, session) {
   
   # ✅ Variables reactivas bien definidas
@@ -2222,7 +2359,8 @@ vertnet_corroborate <- function(species_name, occ_df, radius_km = 50) {
                 #flag problems
                 
                 dat <- data.frame(dat)
-                flags <- clean_coordinates(x = dat, 
+                n_raw_records <- nrow(dat)
+                flags <- clean_coordinates(x = dat,
                                            lon = "decimalLongitude", 
                                            lat = "decimalLatitude",
                                            countries = "countryCode",
@@ -2394,6 +2532,7 @@ vertnet_corroborate <- function(species_name, occ_df, radius_km = 50) {
               observe ({write.csv(dat_cl_bof_ic_y_f_fin, file =fil_cle_da, row.names = FALSE)})
               observe ({write.csv(c_f_coordinates, file =fil_cle_ocu, row.names = FALSE)})
 
+              vn_for_summary <- NULL
               if (isTRUE(input$vertnet_corroborate) && nrow(dat_cl_bof_ic_y_f_fin) > 0) {
                 withProgress(message = 'Corroborating with VertNet...', value = 0.3, {
                   vn_result <- vertnet_corroborate(input$species_name, dat_cl_bof_ic_y_f_fin,
@@ -2405,6 +2544,7 @@ vertnet_corroborate <- function(species_name, occ_df, radius_km = 50) {
 
                 n_total <- nrow(dat_cl_bof_ic_y_f_fin)
                 n_corrob <- sum(vn_result$status == "Corroborado")
+                vn_for_summary <- list(status = vn_result$status, n_total = n_total)
 
                 output$vertnet_summary <- renderUI({
                   div(strong(paste0(n_corrob, " of ", n_total, " records corroborated by VertNet ",
@@ -2421,6 +2561,43 @@ vertnet_corroborate <- function(species_name, occ_df, radius_km = 50) {
                 vertnet_file <- paste0("VertNet corroboration_", input$species_name, "_", timestampe, ".csv")
                 observe({write.csv(dat_cl_bof_ic_y_f_fin, file = vertnet_file, row.names = FALSE)})
               }
+
+              clim_for_summary <- NULL
+              if (isTRUE(input$climate_check) && nrow(dat_cl_bof_ic_y_f_fin) > 0) {
+                withProgress(message = 'Checking climatic plausibility (WorldClim)...', value = 0.3, {
+                  clim_result <- climate_plausibility(dat_cl_bof_ic_y_f_fin)
+                  incProgress(0.7)
+                })
+
+                dat_cl_bof_ic_y_f_fin$Climate_status <- clim_result$status
+                dat_cl_bof_ic_y_f_fin$Climate_detail <- clim_result$detail
+                clim_for_summary <- clim_result
+
+                n_atypical <- sum(clim_result$status == "Atypical")
+                n_climate_total <- sum(clim_result$status %in% c("Typical", "Atypical"))
+
+                output$climate_summary <- renderUI({
+                  div(strong(paste0(n_atypical, " of ", n_climate_total,
+                                     " records show an atypical climate (temperature/precipitation) for this species")))
+                })
+
+                output$climate_table <- DT::renderDataTable({
+                  DT::datatable(
+                    dat_cl_bof_ic_y_f_fin[, c("species", "decimalLongitude", "decimalLatitude",
+                                               "Climate_status", "Climate_detail")],
+                    options = list(pageLength = 5)
+                  )
+                })
+
+                climate_file <- paste0("Climate plausibility_", input$species_name, "_", timestampe, ".csv")
+                observe({write.csv(dat_cl_bof_ic_y_f_fin, file = climate_file, row.names = FALSE)})
+              }
+
+              output$cleaning_summary_text <- renderUI({
+                div(class = "well",
+                    summarize_cleaning_report(input$species_name, n_raw_records, sumflag,
+                                               vn_for_summary, clim_for_summary))
+              })
 
               showModal(modalDialog(
                 title = "Success",

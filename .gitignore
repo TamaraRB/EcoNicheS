@@ -1,0 +1,9 @@
+geodata_cache/
+*_files_*/
+Filtered and cleaned*.csv
+Cleaned Data_*.csv
+Flagged*.csv
+Raw Data_*.csv
+Raw Coordinates_*.csv
+VertNet corroboration_*.csv
+Climate plausibility_*.csv
