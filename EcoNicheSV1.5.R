@@ -754,6 +754,7 @@ ui <- dashboardPage(
                          title = "Results",
                          width = NULL,
                          verbatimTextOutput("errorMessage"),
+                         uiOutput("roc_summary_text"),
                          tableOutput("summaryroc"),
                          dataTableOutput("resultsroc")
                        ) #box
@@ -1570,6 +1571,30 @@ summarize_gains_losses <- function(gain_km2, loss_km2, pres_km2, fut_km2) {
            "%.1f km2 of currently suitable habitat, resulting in %s of %.1f km2 ",
            "(from %.1f km2 to %.1f km2, a %.1f%% change)."),
     gain_km2, loss_km2, direction, abs(net), pres_km2, fut_km2, pct_change
+  )
+}
+
+# --- Resumen en lenguaje natural del analisis de Partial ROC ---
+interpret_partial_roc <- function(pROC_summary) {
+  auc <- unname(pROC_summary["Mean_AUC"])
+  ratio <- unname(pROC_summary["Mean_pAUC_ratio_at_5%"])
+  pval <- unname(pROC_summary["P_value"])
+  significant <- !is.na(pval) && pval < 0.05
+
+  verdict <- if (significant && !is.na(ratio) && ratio > 1) {
+    "performs significantly better than a random prediction"
+  } else if (!significant) {
+    "is not significantly different from a random prediction"
+  } else {
+    "does not clearly outperform a random prediction"
+  }
+
+  sprintf(
+    paste0("Across bootstrap iterations, the model achieved a mean AUC of %.3f and a mean ",
+           "partial-AUC ratio of %.2f (p = %.4f), meaning the model %s. ",
+           "A ratio greater than 1 with p < 0.05 indicates the model discriminates suitable ",
+           "from unsuitable areas better than chance, following Peterson et al. (2008)."),
+    auc, ratio, pval, verdict
   )
 }
 
@@ -3946,6 +3971,58 @@ output$downloadPdfThreshold <- downloadHandler(
   #############################################3
   #######################################################3
   ######################################### Partial roc
+
+  run_partial_roc_analysis <- function(rescale_100) {
+    tryCatch({
+      req(input$sdm_mod, input$occ_proc)
+
+      output$errorMessage <- renderText({ "" })
+
+      mod <- raster::raster(input$sdm_mod$datapath)
+      if (raster::nlayers(mod) > 1) mod <- mod[[1]]
+      if (rescale_100) mod <- mod / 100
+
+      occ <- read.csv(input$occ_proc$datapath)
+      lon_col <- grep("^(lon|longitude|x)$", colnames(occ), ignore.case = TRUE, value = TRUE)[1]
+      lat_col <- grep("^(lat|latitude|y)$", colnames(occ), ignore.case = TRUE, value = TRUE)[1]
+      if (is.na(lon_col) || is.na(lat_col)) {
+        stop("The validation CSV must have longitude/latitude columns (accepted names: lon/longitude/x, lat/latitude/y).")
+      }
+      test_data <- occ[, c(lon_col, lat_col)]
+      colnames(test_data) <- c("longitude", "latitude")
+
+      withProgress(message = 'Running Partial ROC...', value = 0.2, {
+        result <- ntbox::pROC(continuous_mod = mod, test_data = test_data,
+                               n_iter = input$iter, E_percent = input$omission,
+                               boost_percent = input$randper, parallel = FALSE)
+        incProgress(0.8)
+      })
+
+      output$summaryroc <- renderTable({
+        data.frame(Metric = names(result$pROC_summary), Value = round(unname(result$pROC_summary), 4))
+      })
+
+      output$resultsroc <- DT::renderDataTable({
+        DT::datatable(round(result$pROC_results, 4), options = list(pageLength = 5))
+      })
+
+      output$roc_summary_text <- renderUI({
+        div(class = "well", interpret_partial_roc(result$pROC_summary))
+      })
+
+    }, error = function(e) {
+      output$errorMessage <- renderText({ paste("Something went wrong:", e$message) })
+      output$roc_summary_text <- renderUI({ NULL })
+    })
+  }
+
+  observeEvent(input$runButtonEnmEval, {
+    run_partial_roc_analysis(rescale_100 = FALSE)
+  })
+
+  observeEvent(input$runButtonBiomod2, {
+    run_partial_roc_analysis(rescale_100 = TRUE)
+  })
 
 
 
