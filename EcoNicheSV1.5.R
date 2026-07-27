@@ -830,6 +830,7 @@ ui <- dashboardPage(
               title = "Result",
               width = NULL,
               verbatimTextOutput("Result"),    # Display numerical area result
+              uiOutput("area_summary_text"),
               plotOutput("areaMap")           # Display raster map highlighting the suitable area
             )
           )
@@ -849,7 +850,8 @@ ui <- dashboardPage(
                          width = NULL,
                          fileInput("mapa_presente_input", div("Load Map 1", tags$i(class = "fas fa-question-circle", "data-toggle" = "tooltip", "title" = "Upload different maps to evaluate the differences, losses and gains between them. The allowed formats are '.tiff','.tif', '.asc' and '.bil'.")), accept = c('.tiff','.tif', '.asc', '.bil')),
                          fileInput("mapa_futuro_input", div("Load Map 2", tags$i(class = "fas fa-question-circle", "data-toggle" = "tooltip", "title" = "Upload different maps to evaluate the differences, losses and gains between them. The allowed formats are '.tiff','.tif', '.asc' and '.bil'.")), accept = c('.tiff','.tif', '.asc', '.bil')),
-                         actionButton("run_analysis_btn", "Run Analysis")
+                         actionButton("run_analysis_btn", "Run Analysis"),
+                         uiOutput("gains_losses_summary_text")
                        )
                 ),
                 column(width = 4,
@@ -1546,6 +1548,29 @@ summarize_cleaning_report <- function(species_name, n_raw, sumflag, vn = NULL, c
   }
 
   base
+}
+
+# --- Resumen en lenguaje natural del area de idoneidad ---
+summarize_area_result <- function(area_suitable_km2, area_total_km2, threshold) {
+  pct <- if (area_total_km2 > 0) 100 * area_suitable_km2 / area_total_km2 else NA
+  sprintf(
+    paste0("At a suitability threshold of %.2f, %.1f km2 are predicted as suitable habitat, ",
+           "representing %.1f%% of the mapped extent (%.1f km2 total)."),
+    threshold, area_suitable_km2, pct, area_total_km2
+  )
+}
+
+# --- Resumen en lenguaje natural de ganancias y perdidas ---
+summarize_gains_losses <- function(gain_km2, loss_km2, pres_km2, fut_km2) {
+  net <- fut_km2 - pres_km2
+  direction <- if (net > 0) "an overall expansion" else if (net < 0) "an overall contraction" else "no net change"
+  pct_change <- if (pres_km2 > 0) 100 * net / pres_km2 else NA
+  sprintf(
+    paste0("Comparing the two maps, the species is projected to gain %.1f km2 of new suitable habitat and lose ",
+           "%.1f km2 of currently suitable habitat, resulting in %s of %.1f km2 ",
+           "(from %.1f km2 to %.1f km2, a %.1f%% change)."),
+    gain_km2, loss_km2, direction, abs(net), pres_km2, fut_km2, pct_change
+  )
 }
 
   server <- function(input, output, session) {
@@ -3858,12 +3883,19 @@ observeEvent(input$calcularArea, {
       incProgress(2/10, detail = "Summing suitable area...")
       areaSuitability <- global(cell_area_m2, fun = "sum", na.rm = TRUE)[1, 1] / 1e6  # km²
 
+      total_cell_area_m2 <- cellSize(rasterData, unit = "m", mask = TRUE)
+      areaTotal <- global(total_cell_area_m2, fun = "sum", na.rm = TRUE)[1, 1] / 1e6  # km²
+
       incProgress(2/10, detail = "Finalizing...")
       reactiveRaster$data <- rasterFiltered  # Store for plotting/export
 
       # Output numerical result
       output$Result <- renderPrint({
         paste("Area of Suitability above", umbralSuitability, ":", round(areaSuitability, 2), "km²")
+      })
+
+      output$area_summary_text <- renderUI({
+        div(class = "well", summarize_area_result(areaSuitability, areaTotal, umbralSuitability))
       })
 
       # Output filtered map
@@ -3969,6 +4001,26 @@ observeEvent(input$run_analysis_btn, {
     # Guardar automático para debug
     terra::writeRaster(gain, "gain_debug.tif", overwrite = TRUE)
     terra::writeRaster(loss, "loss_debug.tif", overwrite = TRUE)
+
+    incProgress(0.7, detail = "Calculating areas")
+
+    area_km2 <- function(binary_rast) {
+      v <- terra::global(terra::cellSize(binary_rast, unit = "m", mask = TRUE), fun = "sum", na.rm = TRUE)[1, 1]
+      if (is.na(v)) 0 else v / 1e6
+    }
+
+    gain_km2 <- area_km2(gain)
+    loss_km2 <- area_km2(loss)
+    pres_suit <- pres_bin
+    terra::values(pres_suit)[terra::values(pres_suit) == 0] <- NA
+    fut_suit <- fut_bin
+    terra::values(fut_suit)[terra::values(fut_suit) == 0] <- NA
+    pres_km2 <- area_km2(pres_suit)
+    fut_km2 <- area_km2(fut_suit)
+
+    output$gains_losses_summary_text <- renderUI({
+      div(class = "well", summarize_gains_losses(gain_km2, loss_km2, pres_km2, fut_km2))
+    })
 
     incProgress(0.8, detail = "Rendering plots")
 
