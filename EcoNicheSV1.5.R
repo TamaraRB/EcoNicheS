@@ -5,9 +5,20 @@
 #http://shiny.rstudio.com/
 
 
-
+# Raise the maximum upload size Shiny will accept for file inputs (fileInput) to ~80 GB
+# (80000 MiB). Without this, Shiny's default 5 MB limit would reject the raster/shapefile
+# uploads used throughout the app (environmental layers, species occurrence files, etc.).
 options(shiny.maxRequestSize = 80000*1024^2)
 
+# ---- Package dependencies -------------------------------------------------
+# Everything the app needs is loaded here up front: spatial/raster handling (terra, sf, sp,
+# raster, geodata), niche-modeling engines (biomod2, dismo, ENMTools, ntbox, MIAmaxent,
+# usdm, earth, xgboost, gam, spatstat.*), occurrence data access/cleaning (rgbif, rvertnet,
+# CoordinateCleaner, spThin, countrycode), the Shiny UI stack (shiny, shinydashboard,
+# shinyjs, shinyBS, leaflet/leaflet.extras, DT), plotting/reporting (ggplot2, ggthemes,
+# viridis, RColorBrewer, gt/gtExtras), connectivity analysis (gdistance), and parallel
+# processing (foreach, doParallel). Some libraries are loaded more than once further down
+# (harmless, just redundant) - not cleaned up here since that would touch existing code.
 library(shiny)
 library(terra)
 library(usdm)
@@ -68,6 +79,15 @@ library(viridis)
 
 
 
+# ============================================================================
+# UI DEFINITION
+# ============================================================================
+# The whole app is a single shinydashboard page: a header (title/logo/link to the
+# GitHub user manual), a sidebar with one menu item per analysis step, and a body
+# made of one tabItem() per menu entry. Each tabItem() below is a self-contained
+# "page" of the wizard-like workflow (get environmental data -> get/clean occurrence
+# data -> build correlation/pseudoabsence layers -> run biomod2 models -> evaluate
+# with partial ROC -> post-process rasters -> connectivity analysis).
 # Definir UI de la aplicación principal
 ui <- dashboardPage(
   dashboardHeader(title = 'EcoNicheS V. 1.5.0',
@@ -86,6 +106,8 @@ ui <- dashboardPage(
                     )
                   )
   ), #aqui le moví
+  # Sidebar: one entry per workflow step/tab. Sub-menus (menuSubItem) are used where a
+  # step has more than one distinct page (occurrence processing, functional connectivity).
   dashboardSidebar(
     sidebarMenu(
       menuItem(text = HTML("<i class='fa-solid fa-frog'></i> EcoNicheS"), tabName = "tab1"),
@@ -117,14 +139,20 @@ ui <- dashboardPage(
   ")),
     useShinyjs(),
     tabItems(
-      
+
       ###################################################################################
-      
+      # TAB "tab1": Welcome / landing page. Just shows the app title, logo, a thank-you
+      # message and the citation to use if the app is used in a publication. No inputs
+      # or outputs of its own.
       tabItem(tabName = "tab1",
               fluidPage(
-                
-                
-                ##############
+
+
+                ## The tags$head(tags$script(...)) blocks below inject small jQuery snippets.
+                ## Each one watches a specific numeric input (by its input id, e.g. #limit_occ)
+                ## and, if the user clears the field (leaves it blank), resets it to a sane
+                ## default value. This just prevents empty/NA inputs from breaking downstream
+                ## calculations; it has no effect on the actual analysis logic.
                 tags$head(
                   tags$script('
       $(document).on("shiny:connected", function() {
@@ -269,6 +297,10 @@ ui <- dashboardPage(
       #############3333
       
       
+      # TAB "tab2": Environmental Data. Lets the user obtain WorldClim climate rasters
+      # (globally, by country, by drawing an area on an interactive map, or by uploading
+      # their own layers), optionally crop/mask them to a region of interest, and preview
+      # the result. This is the first real analysis step of the workflow.
       tabItem(tabName = "tab2",
               fluidPage(
                 titlePanel("Environmental Data"),
@@ -414,6 +446,11 @@ ui <- dashboardPage(
       
       ########## environmental
       
+      # TAB "subtab1" (under "Occurrence processing"): Get and clean GBIF data. Lets the
+      # user search GBIF for a species' occurrence records, then filter them by
+      # geography/year, optionally cross-check them against VertNet (see the
+      # "vertnet_corroborate" module further down) and flag climate outliers, and
+      # visualize the resulting distribution on a map/table.
       tabItem(tabName = "subtab1",
               fluidPage(
                 titlePanel("Get and clean GBIF data"),
@@ -497,7 +534,11 @@ ui <- dashboardPage(
       
       
       ######################################################################################
-      #############
+      # TAB "subtab2" (under "Occurrence processing"): Clean my own database. Alternative
+      # entry point to "subtab1" for users who already have their own occurrence CSV
+      # (not downloaded through GBIF here). Applies spThin-style spatial thinning so that
+      # only one record remains within a given radius (km_redonda) and lets the user
+      # preview the raw points on a map before/after cleaning.
       tabItem(tabName = "subtab2",
               fluidPage(
                 titlePanel("Clean my own database"),
@@ -538,6 +579,10 @@ ui <- dashboardPage(
       ##########################################################
       #############################################################
       
+      # TAB "tab4": Load and Plot Maps. Generic raster viewer: upload any single raster
+      # (.tiff/.tif/.asc/.bil), see it as an interactive Leaflet map and as a static plot,
+      # and optionally export that plot as a PDF. Used to sanity-check any raster produced
+      # elsewhere in the workflow.
       tabItem(tabName = "tab4",
               fluidPage(
                 titlePanel("Load and Plot Maps"),
@@ -569,6 +614,10 @@ ui <- dashboardPage(
       ##################################################
       ##########################################
       
+      # TAB "tab5": Correlation layers. Uploads a set of environmental rasters and computes
+      # pairwise Pearson correlation plus Variance Inflation Factor (VIF, via the `usdm`
+      # package) so the user can identify and drop redundant/highly-collinear variables
+      # before modeling. Shows a heatmap and lets it be downloaded as PDF.
       tabItem(tabName = "tab5",
               fluidPage(
                 titlePanel("Correlation Layers"),
@@ -600,6 +649,10 @@ ui <- dashboardPage(
       ##########################################
       
       
+      # TAB "tab6": Points and pseudoabsences. Given cleaned occurrence points and a
+      # reference raster mask, generates random background/pseudo-absence points (coded
+      # response = 0) to pair with the real presence points (response = 1), producing the
+      # presence/pseudo-absence table that biomod2 needs as training data.
       tabItem(tabName = "tab6",
               fluidPage(
                 titlePanel("Points and pseudoabsences"),
@@ -639,6 +692,13 @@ ui <- dashboardPage(
       ###################33
       #######33
       
+      # TAB "tab7": biomod2. The core niche-modeling step. Takes the presence/pseudo-absence
+      # table (from "tab6") and the environmental layers, lets the user pick which
+      # single-algorithm models to fit (CTA, GLM, MAXENT, RF, etc.), the calibration/
+      # validation strategy (random split, k-fold, block, etc.), evaluation metrics
+      # (TSS, KAPPA, AUC, BOYCE...) and how to build the ensemble model, then runs
+      # biomod2 and shows model outputs, evaluation scores, variable importance and
+      # response curves.
       tabItem(tabName = "tab7",
               fluidPage(
                 titlePanel("biomod2"),
@@ -707,6 +767,10 @@ ui <- dashboardPage(
       #############################################
       #######################################################
       
+      # TAB "tab8": Load and Plot Maps (second instance). Same generic raster-viewer idea
+      # as "tab4" but with independent inputs/outputs (file_maps2, leaflet_map_2), placed
+      # right after the biomod2 tab so the user can immediately inspect a model output
+      # raster without leaving the modeling workflow.
       tabItem(tabName = "tab8",
               fluidPage(
                 titlePanel("Load and Plot Maps"),
@@ -733,6 +797,11 @@ ui <- dashboardPage(
       #############################################
       #######################################################
       
+      # TAB "tab9": Partial ROC Analysis. Evaluates a model's prediction raster against
+      # independent validation occurrence points using the partial ROC test (bootstrap
+      # iterations, omission threshold, percent of data used), an alternative/complement
+      # to biomod2's built-in evaluation metrics. Offers two run modes depending on
+      # whether the raster is scaled 0-1 (ENMeval-style) or 0-100 (biomod2-style).
       tabItem(tabName = "tab9",
               fluidPage(
                 titlePanel("Partial ROC Analysis"),
@@ -767,6 +836,10 @@ ui <- dashboardPage(
       #################################
       #############################################
       #######################################################
+      # TAB "tab10": Remove urbanization. Takes a potential-distribution (modeled
+      # suitability) raster and an urbanization/land-use raster used as reference, and
+      # masks out the urbanized cells from the potential distribution, producing a more
+      # realistic "achievable" distribution map.
       tabItem(tabName = "tab10",
               fluidPage(
                 titlePanel("Remove urbanization"),
@@ -805,6 +878,9 @@ ui <- dashboardPage(
       #################################
       #############################################
       #######################################################
+      # TAB "tab11": Calculate area. Applies a suitability threshold to a modeled raster
+      # (cells above threshold = suitable) and reports the corresponding suitable area,
+      # with a map highlighting it; the thresholded raster can be downloaded as .asc or PDF.
       tabItem(
         tabName = "tab11",
         fluidPage(
@@ -812,10 +888,16 @@ ui <- dashboardPage(
           column(
             width = 4,
             box(
-              title = div("Data", tags$i(class = "fas fa-question-circle", 
-                                         "data-toggle" = "tooltip", 
+              title = div("Data", tags$i(class = "fas fa-question-circle",
+                                         "data-toggle" = "tooltip",
                                          "title" = "Upload a raster file for the calculation of the area of suitability. The allowed formats are '.tiff', '.tif', '.asc', and '.bil'.")),
               width = NULL,
+              # NOTE: `condition` is not a real argument of shinydashboard::box() (that
+              # parameter only exists on conditionalPanel()) - it is silently ignored here
+              # and has no effect. There is also no "opcionAnalisis" input defined anywhere
+              # in this tab, so even if box() supported it, it wouldn't do anything. Looks
+              # like a leftover from an earlier version of this tab. Left as-is per task
+              # instructions (not modifying existing code).
               condition = "input.opcionAnalisis == 'Calculate area'",
               fileInput("archivoRaster", "Select raster file", accept = c('.tiff', '.tif', '.asc', '.bil')),
               numericInput("umbralSuitability", "Suitability Threshold:", value = 0.7, min = 0, max = 1, step = 0.01),
@@ -842,6 +924,9 @@ ui <- dashboardPage(
       #############################################
       #######################################################
       
+      # TAB "tab12": Gains and Losses Plot. Compares two rasters representing different
+      # time periods/scenarios (e.g. present vs future suitability) and computes/plots
+      # which cells were gained vs lost, with separate downloadable maps for each.
       tabItem(tabName = "tab12",
               fluidPage(
                 titlePanel("Gains and Losses Plot"),
@@ -884,6 +969,12 @@ ui <- dashboardPage(
       #################################
       #############################################
       #######################################################
+      # TAB "tab13": ENMTools. Niche-overlap analysis between two species. Given each
+      # species' presence/pseudo-absence data and shared environmental layers, this tab
+      # can (a) build an ENM for each species with the chosen algorithm(s) (glm, gam, dm,
+      # bc, mx via the ENMTools package), (b) run niche identity/equivalency and
+      # background/similarity hypothesis tests, and (c) run "rangebreak" tests
+      # (Glor & Warren 2011) to test biogeographic hypotheses about the two ranges.
       tabItem(tabName = "tab13",
               fluidPage(
                 titlePanel("Niche Overlap Analysis via ENMTools"),
@@ -954,6 +1045,12 @@ ui <- dashboardPage(
                            actionButton("run_enmtools", "Run ENMTools")
                          )
                   ),
+                  # Results panel for ENMTools: one tabPanel per kind of output (per-model
+                  # summaries/plots for species 1, their response curves, the same two for
+                  # species 2, the raw occurrence points, the hypothesis-test results, and
+                  # the ecospat niche-overlap/rangebreak test). Inside each tabPanel, a
+                  # conditionalPanel per algorithm (glm/gam/dm/bc/mx) shows only the boxes
+                  # for the model(s) actually selected in "model_niche".
                   column(width = 8,
                          box(
                            title = "Model Results",
@@ -1196,9 +1293,10 @@ ui <- dashboardPage(
       #############################################
       #######################################################
       ########################################################Circuit Theory Analysis
-      
-      
-      
+      # TAB "tab14" (under "Functional Connectivity" > "Connectivity Circuit theory"):
+      # Ecological connectivity via circuit theory (gdistance). Takes occurrence points and
+      # a potential-distribution raster (from biomod2) and computes the modeled ecological
+      # "flow"/connectivity surface between populations, downloadable as .asc or PDF.
       tabItem(
         tabName = "tab14",
         fluidPage(
@@ -1245,6 +1343,11 @@ ui <- dashboardPage(
                 plotOutput("connectivity_output"),
                 
                 # Botón de descarga condicional para exportar el mapa en PDF
+                # NOTE: the second half of this condition is missing the "output." prefix
+                # (should likely be "output.connectivity_output !== null"); as written,
+                # "connectivity_output" refers to a non-existent bare JS variable, which
+                # is always undefined/falsy in this context of the boolean expression.
+                # Left unchanged since fixing UI logic is out of scope here.
                 conditionalPanel(
                   condition = "output.connectivity_output !== undefined && connectivity_output !== null",
                   downloadButton("download_asc_connec", "Download Connectivity Map (.asc)"),
@@ -1261,6 +1364,10 @@ ui <- dashboardPage(
       #######################################################
       #########################################################
       
+      # TAB "invert_raster" (under "Functional Connectivity" > "Map Inverter"): inverts the
+      # values of a raster (e.g. turns a suitability surface into a resistance surface, or
+      # vice versa) - a common pre-processing step before circuit-theory or LCP corridor
+      # analysis, which need "resistance to movement" rather than "habitat suitability".
       tabItem(
         tabName = "invert_raster",
         fluidPage(
@@ -1291,6 +1398,11 @@ ui <- dashboardPage(
       #################################
       #############################################
       #######################################################       
+      # TAB "lcp_analysis" (under "Functional Connectivity" > "LCP Corridors"): Least Cost
+      # Path corridor analysis. Given a set of coordinates and a resistance raster, finds
+      # the lowest-resistance path(s) connecting the points (wildlife corridors) and lets
+      # the user download the corridor routes (.csv), the corridor raster (.asc) and a
+      # PDF map.
       tabItem(
         tabName = "lcp_analysis",
         fluidPage(
@@ -1598,8 +1710,21 @@ interpret_partial_roc <- function(pROC_summary) {
   )
 }
 
+  # ============================================================================
+  # SERVER LOGIC
+  # ============================================================================
+  # This is where the app actually does its work. `input` holds the current value of
+  # every widget defined in the UI above (e.g. input$envRun is the "Obtain data" button
+  # click count); `output` is where rendered plots/tables/text get assigned so the UI can
+  # display them; `session` gives access to the current user's browser session. Almost
+  # everything below is either an observeEvent() block (runs some code whenever a given
+  # button is clicked / input changes) or an output$xxx <- render...() block (recomputes
+  # a specific output whenever the reactive values it depends on change).
   server <- function(input, output, session) {
-  
+
+  # Small pieces of state shared across observers/outputs for the connectivity/corridor
+  # analyses (holds the last computed raster/routes so later steps - e.g. downloads - can
+  # reuse them without recomputing).
   # ✅ Variables reactivas bien definidas
   reactiveRaster <- reactiveVal(NULL)
   routes_data <- reactiveVal(NULL)
@@ -1607,6 +1732,9 @@ interpret_partial_roc <- function(pROC_summary) {
   corridors_raster <- reactiveVal(NULL)
 
   #### empieza environmental
+  # Dynamically builds one threshold slider per ensemble metric the user picked in the
+  # biomod2 tab (input$ensembleMetrics), since the number of metrics - and therefore the
+  # number of sliders needed - isn't known until the user selects them.
   output$threshold_ui <- renderUI({
 
   req(input$ensembleMetrics)
@@ -1625,10 +1753,20 @@ interpret_partial_roc <- function(pROC_summary) {
   }) |> tagList()
 
 })
-  
-  
+
+
+  # Triggered by the "Obtain data" button on the Environmental Data tab (mode 1: global
+  # WorldClim / mode 2: WorldClim by country). Validates that the required "Identifier"
+  # text field(s) were filled in (needed to name the saved files), then downloads the
+  # WorldClim layers and optionally crops/saves them further down in this block.
   observeEvent(input$envRun, {
-    
+
+    # The next several nested if/else blocks are all input validation: for every
+    # combination of "mode" (global/country) x "crop option" x "save option" that
+    # requires an identifier text field, check that the relevant identifier was actually
+    # typed in; if not, show an error modal and stop before touching the network/disk.
+    # Only once all the relevant identifiers check out does execution reach the
+    # tryCatch({...}) below that actually downloads data.
     if (input$options_env_mode == 1 && input$options_crop_global == 1 && input$save_data == 1 && !is.character(input$identifier_env) || input$options_env_mode == 1 && input$options_crop_global == 1 && input$save_data == 1 && input$identifier_env == "" || input$options_env_mode == 1 && input$options_crop_global == 2 && input$save_data_env == 1 && !is.character(input$identifier_env) || input$options_env_mode == 1 && input$options_crop_global == 2 && input$save_data_env == 1 && input$identifier_env == "") {
       showModal(modalDialog(
         title = "Error",
@@ -1661,9 +1799,14 @@ interpret_partial_roc <- function(pROC_summary) {
               
               
               resolution_selection <- c(10, 5, 2.5, 0.5)[as.numeric(input$resoltion_env)]
-              
+
+              # ---- Mode 1: global WorldClim download ----
+              # Downloads the chosen variable at the chosen resolution for the whole
+              # world, plots it, optionally saves each layer as .asc, and if a bounding
+              # box (xmin/xmax/ymin/ymax) was requested, crops the global layers to it and
+              # saves/plots the cropped version too.
               if (input$options_env_mode == 1) {
-                
+
                 withProgress(message = 'Doing important stuff...', value = 0, {
                   total_iterations_glo <- 1
                   total_progress_glo <- 1
@@ -1737,8 +1880,12 @@ interpret_partial_roc <- function(pROC_summary) {
                 }) #withprogress
               }
               
+              # ---- Mode 2: WorldClim by country ----
+              # Same idea as mode 1 but downloads data already clipped to the named
+              # country (geodata::worldclim_country) instead of the whole globe, with the
+              # same optional further crop/save/plot steps.
               if (input$options_env_mode == 2) {
-                
+
                 withProgress(message = 'Doing important stuff...', value = 0, {
                   total_iterations_cou <- 1
                   total_progress_cou <- 1
@@ -1831,6 +1978,9 @@ interpret_partial_roc <- function(pROC_summary) {
     } # need to
   })
   
+  # Mode 3 (interactive map): builds a Leaflet map with a rectangle-drawing toolbar so the
+  # user can define their own bounding box by drawing on the map instead of typing
+  # lon/lat values.
   # Crear el mapa interactivo con opciones de dibujo
   output$map_envlayers <- renderLeaflet({
     leaflet() %>%
@@ -1848,13 +1998,21 @@ interpret_partial_roc <- function(pROC_summary) {
   })
   
   # Capturar el rectángulo dibujado
+  # Fires whenever the user finishes drawing a rectangle on the map above. Converts the
+  # drawn GeoJSON coordinates into an sf polygon and stores it as "drawn_polygon" in the
+  # global environment so the envRun2 handler below (and possibly other code) can read it
+  # later - note this uses a global variable rather than a reactiveVal, so it persists
+  # across sessions/redraws until overwritten.
   observeEvent(input$map_envlayers_draw_new_feature, {
     feature <- input$map_envlayers_draw_new_feature
     coords <- feature$geometry$coordinates[[1]]
     polygon <- st_polygon(list(do.call(rbind, lapply(coords, function(coord) c(coord[[1]], coord[[2]])))))
     assign("drawn_polygon", polygon, envir = .GlobalEnv)
   })
-  
+
+  # Triggered by the "Obtain data" button in interactive-map mode (options_env_mode == 3).
+  # Requires a polygon to have been drawn first; downloads global WorldClim data, crops it
+  # to the drawn polygon, plots and optionally saves the result.
   observeEvent(input$envRun2, {
     if (!exists("drawn_polygon")) {
       showModal(modalDialog(
@@ -1953,9 +2111,12 @@ interpret_partial_roc <- function(pROC_summary) {
   #################3#########33
   #########################
   ############################3 mask con econiches
-  
+  # Triggered by "Process and Mask Layers p" (country-mode masking). Downloads WorldClim
+  # data for the given country, then uses the uploaded .asc mask file to crop/mask those
+  # layers (resampling the mask to match the WorldClim grid first) and saves each masked
+  # layer as a GeoTIFF.
   observeEvent(input$process_mask_eco, {
-    
+
     if (!is.character(input$country_env) || input$country_env == "") {
       showModal(modalDialog(
         title = "Error",
@@ -2063,9 +2224,12 @@ interpret_partial_roc <- function(pROC_summary) {
   ############################3 mask con econiches
   
   ### mask and my own files
-  
+  # Triggered by "Process and Mask Layers" (own-files mode). Same masking idea as above,
+  # but here the environmental layers themselves are user-uploaded .asc files rather than
+  # a WorldClim download; stacks them, resamples the uploaded mask to match, applies it,
+  # and writes each masked layer as GeoTIFF.
   observeEvent(input$process_mask, {
-    
+
     withProgress(message = 'Doing important stuff...', value = 0, {
       total_iterations_mask <- 1
       total_progress_mask <- 1
@@ -2146,10 +2310,14 @@ interpret_partial_roc <- function(pROC_summary) {
   
   
   ########################### shape
-  
+  # Triggered by "Process and Mask Layers" in the shapefile-based cropping panel. Copies
+  # the uploaded shapefile parts (.shp/.shx/.dbf/etc.) into a temp dir so they can be read
+  # together with st_read(), reprojects the shapefile to match the uploaded rasters' CRS,
+  # then crops+masks each uploaded raster to the shapefile boundary and writes it out as
+  # .asc, plotting all resulting layers in a grid.
   observeEvent(input$shape_cut, {
-    
-    tryCatch({    
+
+    tryCatch({
       
       if (is.null(input$shape_set) || is.null(input$maskCut)) {
         showModal(modalDialog(
@@ -2240,8 +2408,18 @@ interpret_partial_roc <- function(pROC_summary) {
   
   
   ##############################################################################################################3
+  # ---- "Get and clean GBIF data" tab (subtab1) ----
+  # Triggered by "Obtain occurrences". Queries GBIF (rgbif::occ_search) for the species
+  # name typed in, keeps only records that have coordinates, drops columns that don't
+  # exist for this species/dataset, then runs CoordinateCleaner::clean_coordinates() to
+  # flag likely-bad records (duplicated equal lat/lon, zeros, country centroids/capitals,
+  # coordinates outside the stated country). Produces the raw/leaflet/ggplot map outputs,
+  # the per-country and per-year summary tables, and writes several CSV snapshots (raw,
+  # coordinates-only, cleaned, flagged) to a timestamped folder. Also builds the
+  # "country_select" dropdown used by the filtering step below, and registers the
+  # observeEvent(input$Remove_l_p_r, ...) handler (see NOTE further down).
   observeEvent(input$runOcc, {
-    
+
     if (!is.character(input$species_name) || input$species_name == "") {
       showModal(modalDialog(
         title = "Error",
@@ -2501,6 +2679,16 @@ interpret_partial_roc <- function(pROC_summary) {
             })
             # aqui termina progress
             ###################ahora aqui lo puse
+            # NOTE: this observeEvent(input$Remove_l_p_r, ...) is defined *inside* the
+            # observeEvent(input$runOcc, ...) handler above, instead of at the top level of
+            # server(). That means every time the user clicks "Obtain occurrences" again
+            # (e.g. to search a new species), a brand-new observer for the "Filter
+            # occurrences" button is registered on top of the previous one(s) - old
+            # observers are never destroyed. Clicking "Filter occurrences" would then run
+            # this filtering logic once per accumulated observer (using stale closures
+            # from earlier searches), which can duplicate side effects (file writes,
+            # popups) and worsen with each new species search in the same session. Left
+            # unchanged since restructuring this would change execution behavior.
             observeEvent(input$Remove_l_p_r, {
 
               if (is.null(input$geographicfilter) || length(input$geographicfilter) == 0) {
@@ -2679,9 +2867,11 @@ interpret_partial_roc <- function(pROC_summary) {
   #####################################################################33
   
   ## my own
-  
+  # ---- "Clean my own database" tab (subtab2) ----
+  # Fires as soon as a file is uploaded via fileInput("file_for_cleaning", ...): just
+  # reads the CSV and renders it as a preview table, before any cleaning happens.
   observeEvent(input$file_for_cleaning, {
-    
+
     tryCatch({
       file_clean_mio1 <- input$file_for_cleaning
       filecleaningonly1 <- read.csv(file_clean_mio1$datapath)
@@ -2717,10 +2907,17 @@ interpret_partial_roc <- function(pROC_summary) {
   })
   
   
+  # Triggered by "Check that the data matches". Verifies that the column names typed in
+  # (LAT/LONG/SPEC) actually exist in the uploaded file, and enables/disables the "Clean
+  # database" button (clean_my_odb) accordingly, showing a match/no-match status message.
+  # NOTE: this registers observeEvent(input$file_for_cleaning, ...) again *inside* this
+  # handler (same pattern as the runOcc/Remove_l_p_r nesting above) - every click on
+  # "Check that the data matches" adds another observer reacting to future file uploads,
+  # instead of replacing the previous one. Left unchanged (not modifying existing logic).
   observeEvent(input$check, {
     dataMatch <- reactiveVal(FALSE)
     cleanedFlag <- reactiveVal(FALSE)
-    
+
     if (is.null(input$file_for_cleaning)) {
       showModal(modalDialog(
         title = "Error",
@@ -2779,8 +2976,12 @@ interpret_partial_roc <- function(pROC_summary) {
   ##############################3
   
   
+  # Triggered by "Clean database" (enabled only after a successful column-name check
+  # above). Runs the actual spatial thinning of the user's own occurrence file: keeps one
+  # record per km_redonda-kilometer radius, similar in spirit to the GBIF cleaning tab but
+  # for user-supplied data.
   observeEvent(input$clean_my_odb, {
-    tryCatch({ 
+    tryCatch({
       if (!input$check) {
         showModal(modalDialog(
           title = "Error",
@@ -2858,7 +3059,8 @@ interpret_partial_roc <- function(pROC_summary) {
   })
   
   #######3333mywon mapa
-  
+  # Triggered by "View on a map" (subtab2): pops up a small modal dialog asking the user
+  # to (re-)pick a CSV file just to preview it on a map before running the actual cleaning.
   observeEvent(input$vis_map, {
     showModal(modalDialog(
       title = "Selecciona el archivo .csv",
@@ -2867,7 +3069,10 @@ interpret_partial_roc <- function(pROC_summary) {
       clickable = TRUE
     ))
   })
-  
+
+  # Triggered by the "View" button inside the modal above: reads the picked CSV, keeps
+  # only the species/lon/lat columns (named via the LAT/LONG/SPEC inputs), and shows the
+  # raw points on a Leaflet map with marker clustering.
   observeEvent(input$selectviewButton, {
     removeModal()
     map_mywon <- input$mapFile
@@ -2900,8 +3105,13 @@ interpret_partial_roc <- function(pROC_summary) {
   ####################################-------------------------------------------------
   
   
+  # ---- "Load and Plot Maps" tab (tab4) ----
+  # Triggered by "Load Leaflet Map". Sets up an empty Leaflet map placeholder and, via
+  # output$mapPlot, renders the uploaded raster (terra::rast) as a static plot; if the
+  # Leaflet map is already initialized, overlays the raster on it too. Also wires up the
+  # PDF download button for the currently loaded raster.
   observeEvent(input$load_leaflet_button, {
-    tryCatch({ 
+    tryCatch({
       if (is.null(input$file_maps)) {
         showModal(modalDialog(
           title = "Error",
@@ -3007,15 +3217,22 @@ interpret_partial_roc <- function(pROC_summary) {
   ####################################################################################
   
   #correlation layers
-  
+  # ---- "Correlation layers" tab (tab5) ----
+  # NOTE: this observer fires whenever files are uploaded to "file_input" but its result
+  # (bioFinal) is a local variable that is never stored anywhere (no reactiveVal/output
+  # assignment), so this whole block currently has no visible effect - the real work
+  # happens in the observeEvent(input$analyze_button, ...) block below instead. Also,
+  # `input$file_input1$name` looks like a typo for `input$file_input$name` (there is no
+  # "file_input1" widget defined in the UI), which would make `names(file_list1)` NULL.
+  # Left unchanged since this doesn't seem to affect the tab's actual behavior.
   observeEvent(input$file_input, {
-    
-    tryCatch({ 
+
+    tryCatch({
       file_list1 <- input$file_input$datapath
       names(file_list1) <- input$file_input1$name
       bioFinal <- stack(file_list1)
-      
-      
+
+
     }, error = function(e) {
       # Error handling for a bad internet connection
       if (inherits(e, "error")) {
@@ -3033,10 +3250,14 @@ interpret_partial_roc <- function(pROC_summary) {
     
   })
   
+  # Triggered by "Calculate Correlation". Stacks the uploaded environmental rasters,
+  # computes the Pearson correlation matrix and heatmap (ntbox::raster.cor.matrix /
+  # raster.cor.plot) and the Variance Inflation Factor (usdm::vifcor) at the chosen
+  # threshold, and renders the resulting tables/plot/download button.
   observeEvent(input$analyze_button, {
-    
-    tryCatch({ 
-      
+
+    tryCatch({
+
       if (is.null(input$file_input)) {
         showModal(modalDialog(
           title = "Error",
@@ -3147,22 +3368,27 @@ interpret_partial_roc <- function(pROC_summary) {
     })
   })
   ###########################Correlation
-  
+
   #Occurrence points and pseudousences generator
+  # Shared reactive state for the biomod2 tab (tab7): the loaded presence/pseudo-absence
+  # table, the environmental layers, and the model evaluation/variable-importance results
+  # produced once biomod2 runs.
   data <- reactiveVal(NULL)
   layers <- reactiveVal(NULL)
   evaluations <- reactiveVal(NULL)
   varImportance <- reactiveVal(NULL)
-  
+
   # Función para cargar la base de datos
+  # Fires when a file is uploaded to fileInput("file", ...) on the biomod2 tab: reads the
+  # presence/pseudo-absence CSV into the `data` reactiveVal and previews it as a table.
   observeEvent(input$file, {
-    
-    tryCatch({ 
+
+    tryCatch({
       file <- input$file
       data_raw <- read.csv(file$datapath)
       data(data_raw)
       output$data_table <- renderTable(data())
-      
+
     }, error = function(e) {
       # Error handling for a bad internet connection
       if (inherits(e, "error")) {
@@ -3179,17 +3405,21 @@ interpret_partial_roc <- function(pROC_summary) {
     })
     
   }) #inputfile
-  
-  
+
+
+  # NOTE: this is a second, separate observeEvent(input$file, ...) reacting to the same
+  # upload as the one just above - it re-reads the same CSV (as "points") and overwrites
+  # `data()` with it again. Functionally redundant with the previous block (both just end
+  # up storing the same data), but harmless since it produces the same result. Left as-is.
   observeEvent(input$file, {
-    
-    tryCatch({ 
+
+    tryCatch({
       points <- read.csv(input$file$datapath, header = TRUE)
       data(points)
     }, error = function(e) {
       # Error handling for a bad internet connection
       if (inherits(e, "error")) {
-        
+
         showModal(
           modalDialog(
             title = "Error",
@@ -3200,9 +3430,13 @@ interpret_partial_roc <- function(pROC_summary) {
         )
       }
     })
-    
+
   }) #input file datapoit
-  
+
+  # NOTE: reacts to input$addColumns, but no widget with id "addColumns" is defined
+  # anywhere in the UI above - this observer can never actually fire through normal user
+  # interaction (it appears to be leftover/orphaned code from an earlier version of this
+  # tab). Left unchanged.
   observeEvent(input$addColumns, {
     
     tryCatch({ 
@@ -3233,9 +3467,16 @@ interpret_partial_roc <- function(pROC_summary) {
   
   
   # Occurrence points and pseudousences generator
+  # ---- "Points and pseudoabsences" tab (tab6) ----
+  # Triggered by "Generate data". Reads the presence-only occurrence CSV and a reference
+  # raster mask, draws the requested number of random background points within the mask
+  # extent (dismo::randomPoints), tags presences as Response=1 and the random points as
+  # Response=0, combines them into one table and writes it out as the output CSV that
+  # feeds into biomod2. Also renders a static plot and an interactive Leaflet map of both
+  # point sets, and wires up the PDF download.
   observeEvent(input$run_script, {
-    
-    tryCatch({ 
+
+    tryCatch({
       
       withProgress(message = 'Generating the background data and creating the corresponding database...', value = 0, {
         total_iterations_leafps <- 1
@@ -3332,10 +3573,13 @@ interpret_partial_roc <- function(pROC_summary) {
   ####################################
   ####################################
   # Biomod2 and more
-  
+  # NOTE: the "Load Database" block below duplicates the observeEvent(input$file, ...)
+  # pair already defined earlier (search for "Función para cargar la base de datos"
+  # above) - same read.csv + data(data_raw)/renderTable logic registered a second time for
+  # the same input id. Harmless (same result) but redundant. Left unchanged.
   # Load Database
   observeEvent(input$file, {
-    tryCatch({  
+    tryCatch({
       file <- input$file
       data_raw <- read.csv(file$datapath)
       data(data_raw)
@@ -3356,14 +3600,16 @@ interpret_partial_roc <- function(pROC_summary) {
     }) #######trycatch
   })
   
+  # NOTE: duplicate of the "points <- read.csv(...); data(points)" observer defined
+  # earlier for the same input id (input$file) - same redundancy as noted above.
   observeEvent(input$file, {
-    tryCatch({  
+    tryCatch({
       points <- read.csv(input$file$datapath, header = TRUE)
       data(points)
     }, error = function(e) {
       # Error handling for a bad internet connection
       if (inherits(e, "error")) {
-        
+
         showModal(
           modalDialog(
             title = "Error",
@@ -3375,9 +3621,12 @@ interpret_partial_roc <- function(pROC_summary) {
       }
     }) #######trycatch
   })
-  
+
+  # NOTE: duplicate of the earlier observeEvent(input$addColumns, ...) - and, like that
+  # one, "addColumns" is not a widget defined in the UI, so this observer is unreachable
+  # through the app's own interface.
   observeEvent(input$addColumns, {
-    tryCatch({  
+    tryCatch({
       if (!is.null(data())) {
         points <- data()
         points <- cbind(points, rep.int(1, nrow(points)))
@@ -3400,11 +3649,22 @@ interpret_partial_roc <- function(pROC_summary) {
     }) #######trycatch
   })
   # Load .asc layers
-  
+
   # Run Biomod2 models
+  # Triggered by "Run biomod2 models" - the main modeling step. Loads the uploaded
+  # environmental layers into a raster stack, then: (1) formats the presence/pseudo-
+  # absence data for biomod2 (BIOMOD_FormatingData), (2) fits the selected single
+  # algorithms with the chosen CV strategy/repetitions (BIOMOD_Modeling), (3) projects
+  # those models onto the current environmental layers (BIOMOD_Projection), (4) builds an
+  # ensemble model from the single models using the chosen ensemble metrics/thresholds
+  # (BIOMOD_EnsembleModeling) and projects it (BIOMOD_EnsembleForecasting). Evaluation
+  # scores and variable-importance tables are extracted, saved to CSV, and stored in the
+  # `evaluations`/`varImportance` reactiveVals; several renderPlot()/downloadHandler()
+  # outputs are then defined for the evaluation, variable-importance and response-curve
+  # plots (and their PDF exports).
   observeEvent(input$runBiomod, {
-    tryCatch({  
-      
+    tryCatch({
+
       ########################33prueba cargando biomod2
       if (is.null(input$file) || is.null(input$layerFiles)) {
         showModal(modalDialog(
@@ -3718,6 +3978,10 @@ output$downloadEvalScoresPlotPDF <- downloadHandler(
   
   
   
+  # ---- second "Load and Plot Maps" tab (tab8) ----
+  # Triggered by "Load Leaflet Map" on tab8. Reads the uploaded raster and renders it as
+  # an interactive Leaflet map with a satellite/OSM base-layer toggle and a color legend
+  # (this tab has no separate static-plot output, unlike tab4).
   observeEvent(input$load_leaflet_button_2, {
     tryCatch({
       if (is.null(input$file_maps2)) {
@@ -3788,9 +4052,15 @@ output$downloadEvalScoresPlotPDF <- downloadHandler(
   
   
   # Remove urbanization
+  # ---- "Remove urbanization" tab (tab10) ----
+  # Triggered by "Run Analysis". Loads the urbanization raster and the potential-
+  # distribution raster, merges them (terra/raster::merge - urbanization values overwrite
+  # the modeled distribution where present) to mask out urbanized cells, writes the result
+  # to disk as .asc, and renders all three rasters (urbanization, original distribution,
+  # merged result) on separate Leaflet maps.
   observeEvent(input$ejecutar, {
-    
-    tryCatch({ 
+
+    tryCatch({
       
       withProgress(message = 'Loading maps...', value = 0, {
         total_iterationsurb <- 1
@@ -3875,7 +4145,18 @@ output$downloadEvalScoresPlotPDF <- downloadHandler(
   #################################################
   #################################################
   ################################################# Calculate area
-
+  # ---- "Calculate area" tab (tab11) ----
+  # NOTE: these library() calls execute again here, in the middle of server()'s body
+  # (they run once per app session start, not once per click) - redundant with the
+  # top-of-file library() calls but harmless since library() is idempotent.
+  # NOTE: this reassigns `reactiveRaster` as a reactiveValues(data = NULL) object, whereas
+  # earlier in server() (see near the top, "Variables reactivas bien definidas")
+  # `reactiveRaster` was created as a plain reactiveVal(NULL) - a different reactive type
+  # with a different access pattern (reactiveRaster() vs reactiveRaster$data). Because
+  # this second assignment runs every time a new session starts (before any button here
+  # is clicked) and nothing between the two assignments reads the reactiveVal version,
+  # it simply overwrites the name; the earlier reactiveVal(NULL) declaration ends up dead.
+  # Kept as-is since not part of this tab's own behavior.
 
 # Load necessary libraries
 library(shiny)
@@ -3886,6 +4167,11 @@ library(viridis)
 reactiveRaster <- reactiveValues(data = NULL)
 
 # Calculate Area and Display on Map using `terra`
+# Triggered by "Calculate Area of Suitability": loads the uploaded raster, applies the
+# suitability threshold (cells below it become NA), computes the suitable area and the
+# total mapped area in km2 (terra::cellSize + global sum), stores the thresholded raster
+# in reactiveRaster$data for the map/download outputs below, and shows both the numeric
+# result and a natural-language summary (summarize_area_result()).
 observeEvent(input$calcularArea, {
   tryCatch({
     req(input$archivoRaster)
@@ -3971,7 +4257,13 @@ output$downloadPdfThreshold <- downloadHandler(
   #############################################3
   #######################################################3
   ######################################### Partial roc
-
+  # ---- "Partial ROC Analysis" tab (tab9) ----
+  # Shared implementation for both "Run ROC" buttons: loads the prediction raster and the
+  # validation occurrence CSV (auto-detecting the lon/lat column names), runs
+  # ntbox::pROC() with the requested bootstrap settings, and renders the summary table,
+  # detailed results table, and a plain-language interpretation (interpret_partial_roc()).
+  # `rescale_100` divides the raster by 100 first for models whose suitability values are
+  # on a 0-100 scale (typical biomod2 output) instead of 0-1.
   run_partial_roc_analysis <- function(rescale_100) {
     tryCatch({
       req(input$sdm_mod, input$occ_proc)
@@ -4016,10 +4308,13 @@ output$downloadPdfThreshold <- downloadHandler(
     })
   }
 
+  # "Run ROC (0-1)" - raster already scaled 0-1.
   observeEvent(input$runButtonEnmEval, {
     run_partial_roc_analysis(rescale_100 = FALSE)
   })
 
+  # "Run ROC (0-100)" - raster scaled 0-100 (e.g. straight from biomod2), gets divided by
+  # 100 before the same analysis.
   observeEvent(input$runButtonBiomod2, {
     run_partial_roc_analysis(rescale_100 = TRUE)
   })
@@ -4035,7 +4330,13 @@ output$downloadPdfThreshold <- downloadHandler(
   #############################################3
   #######################################################3
   #######################gains and looses
-
+  # ---- "Gains and Losses Plot" tab (tab12) ----
+  # Triggered by "Run Analysis". Loads the two rasters (present/future or scenario A/B),
+  # aligns them (resample), normalizes to a 0-1 scale if they look like 0-100 biomod2
+  # output, binarizes both at a fixed 0.5 threshold, then flags "gain" cells (unsuitable
+  # -> suitable) and "loss" cells (suitable -> unsuitable). Computes areas in km2 for gain,
+  # loss and each map's suitable area, shows a natural-language summary
+  # (summarize_gains_losses()), plots both change maps and wires up their downloads.
 observeEvent(input$run_analysis_btn, {
 
   req(input$mapa_presente_input, input$mapa_futuro_input)
@@ -4144,10 +4445,19 @@ observeEvent(input$run_analysis_btn, {
   
   
   
+  # ---- "ENMTools" tab (tab13) ----
+  # Triggered by "Run ENMTools". This is the largest observer in the app: it stacks the
+  # uploaded environmental layers, builds an ENMTools `enmtools.species` object for each
+  # species (presence points + a background buffer + background/pseudo-absence points
+  # taken from each CSV's Response==0 rows), fits the selected model type(s) for each
+  # species, then (depending on what's checked in "checkbox_opciones") runs niche
+  # identity/equivalency and background/similarity tests between the two species, plus a
+  # rangebreak test. Every model/plot/test produces its own output$... assignment further
+  # down in this same block (see the per-model conditionalPanels wired up in the UI).
   observeEvent(input$run_enmtools, {
-    
-    tryCatch({ 
-      
+
+    tryCatch({
+
       if (is.null(input$sp1_enmtools) || is.null(input$sp2_enmtools) || is.null(input$layerFilesENM) || is.null(input$model_niche) || length(input$model_niche) == 0 || is.null(input$options_rblmodel)) {
         showModal(modalDialog(
           title = "Error",
@@ -4297,6 +4607,26 @@ observeEvent(input$run_analysis_btn, {
             })
             
             ####################################3 modelos
+            # NOTE: this section builds the per-model ENMs for species 1 and 2 based on
+            # input$options_species_model (radio button "Would you like to build an ENM
+            # for both species?", 1 = Yes, 2 = "No, species 2 data is for overlap analysis
+            # only"). As written: the `== 1` branch immediately below only builds models
+            # for species 1 (into output$modelPlot_glm etc.) - species 2 never gets an ENM
+            # in this branch, even though the option is labelled "Yes" (build for both).
+            # The `== 2` branch further down duplicates that same species-1 model-building
+            # code (labelled "especie 1" in a comment) *and then* also builds species-2
+            # models (labelled "especie 2", writing to output$modelPlot_glm2 etc.) - i.e.
+            # selecting "No" ends up building ENMs for *both* species, the opposite of
+            # what the option's label suggests. This looks like the two branches'
+            # intended behavior may be swapped, or the "especie 1" duplicate inside the
+            # `== 2` branch was left in by mistake. Separately, inside that `== 2` branch
+            # the sp2 downloadHandlers for GLM/DM/BC/Maxent are assigned to
+            # output$downloadPdf_glmmodel / _dmmodel / _bcmodel / _mxmodel (no "2" suffix)
+            # instead of the "...model2" ids the UI actually defines download buttons for
+            # (only the GAM one correctly uses "downloadPdf_gammodel2") - so those three
+            # sp2 PDF buttons in the UI are wired to nothing, while the *sp1* PDF buttons
+            # end up silently re-pointed at the sp2 plots instead (last assignment to the
+            # same output id wins). Left unchanged since fixing this would alter behavior.
             #especie 1
             if (input$options_species_model == 1) {
               
@@ -4619,6 +4949,9 @@ observeEvent(input$run_analysis_btn, {
             
             
             #######################3 modelos
+            # Hypothesis tests: run independently of the models built above, using the
+            # sp1/sp2 enmtools.species objects directly with the model type chosen in
+            # "model_niche_s". Each checkbox in "checkbox_opciones" enables one test.
             if (1 %in% input$checkbox_opciones) {
               # Realizar Niche identity or equivalency test
               id.glm <- identity.test(species.1 = sp1, species.2 = sp2, env = env, type = input$model_niche_s, nreps = 4)
@@ -4658,16 +4991,19 @@ observeEvent(input$run_analysis_btn, {
             }
             
             
+            # Rangebreak test (Glor & Warren 2011): always run regardless of the
+            # checkboxes above, using whichever model type was picked in "options_rblmodel".
             model_type_rbl <- switch(input$options_rblmodel,
                                      "1" = "glm",
                                      "2" = "gam",
                                      "3" = "dm",
                                      "4" = "bc",
                                      "5" = "maxent")
-            
+
             rbl.glm <- rangebreak.linear(sp1, sp2, env, type = model_type_rbl, nreps = 4)
-            
-            
+
+            # Ecospat-based niche overlap/equivalency test (always run too, independent of
+            # the checkboxes), shown in the "Ecospat test" results tab.
             esp.bg.sym <- enmtools.ecospat.bg(sp1, sp2, env, test.type = "symmetric")
             incProgress(1/10, detail = "Ploting...")
             
@@ -4778,6 +5114,13 @@ observeEvent(input$run_analysis_btn, {
   
   
   
+  # ---- "Ecological connectivity" tab (tab14, circuit theory) ----
+  # Triggered by "Run Analysis". Loads the presence points (keeping only Response == 1
+  # rows) and the potential-distribution raster, upsamples the raster resolution for a
+  # finer-grained circuit-theory analysis, and (further below) builds a conductance
+  # surface from the habitat raster and runs a circuit-theory-style connectivity/current
+  # flow computation (via gdistance) between the presence points, producing the ecological
+  # flow map and its downloads.
   observeEvent(input$run_connectivity, {
     withProgress(message = 'Executing connectivity analysis...', value = 0, {
       tryCatch({
@@ -4818,30 +5161,35 @@ observeEvent(input$run_analysis_btn, {
         if (nrow(Pj_sample) < 2) stop("Not enough valid points for connectivity analysis.")
         
         # Step 3: Calcular probabilidades de paso
+        # Builds a gdistance transition (conductance) surface from the habitat raster -
+        # cells with higher suitability conduct "flow" more easily (1/mean_value, so low
+        # suitability = high resistance) - then for every pair of presence points, computes
+        # the circuit-theory current/passage probability between them (gdistance::passage).
         incProgress(1/5, detail = "Calculating connectivity...")
-        
+
         if (nrow(Pj_sample) < 2) stop("Insufficient points for connectivity analysis.")
         Pj_combn <- combn(nrow(Pj_sample), 2, simplify = TRUE) %>% t()
-        
+
         transition_function <- function(x) {
           mean_value <- mean(x, na.rm = TRUE)
-          if (is.na(mean_value) || mean_value == 0) return(1)  
+          if (is.na(mean_value) || mean_value == 0) return(1)
           1 / mean_value
         }
-        
+
         transition_matrix <- transition(habitat_raster, transition_function, directions = 8)
         transition_matrix <- geoCorrection(transition_matrix, type = "c", multpl = FALSE)
-        
+
         passages <- list()
         for (i in 1:nrow(Pj_combn)) {
           locations <- Pj_sample[Pj_combn[i, ], , drop = FALSE]
           print(paste("Processing pair:", i, "of", nrow(Pj_combn)))
           if (any(is.na(locations))) next
-          passages[[i]] <- passage(transition_matrix, origin = locations[1, ], 
+          passages[[i]] <- passage(transition_matrix, origin = locations[1, ],
                                    goal = locations[2, ], theta = 0.00001)
           print(paste((i / nrow(Pj_combn)) * 100, "% complete"))
         }
-        
+
+        # Average all pairwise passage rasters into one overall connectivity/flow surface.
         incProgress(1/5, detail = "Finalizing output...")
         
         # **AUMENTAR RESOLUCIÓN EN EL MAPA DE CONECTIVIDAD**
@@ -4888,10 +5236,12 @@ observeEvent(input$run_analysis_btn, {
   ##########################################
   
   # Map Inversion in the Map Inverter Tab
+  # ---- "Map Inverter" tab (invert_raster) ----
+  # Fires as soon as a raster is uploaded: just previews it (no inversion yet).
   observeEvent(input$invertRasterFile, {
     tryCatch({
       req(input$invertRasterFile)
-      
+
       # Display loaded raster only in the Map Inverter tab
       raster_map <- rast(input$invertRasterFile$datapath)
       output$loadedRasterPlot <- renderPlot({
@@ -4901,7 +5251,10 @@ observeEvent(input$run_analysis_btn, {
       showNotification("An error occurred during the connectivity analysis.", type = "error")
     }) #trycatch
   })
-  
+
+  # Triggered by "Invert Raster": multiplies every cell by -1 (the simplest possible
+  # inversion - e.g. turning "higher = more suitable" into "higher = more resistant"),
+  # plots the result and wires up its .asc download.
   observeEvent(input$invertRaster, {
     tryCatch({
       req(input$invertRasterFile)
@@ -4931,9 +5284,17 @@ observeEvent(input$run_analysis_btn, {
   
   
   ################################3
+  # ---- "LCP Corridors" tab (lcp_analysis) ----
+  # Triggered by "Run Corridor Analysis". Reads the presence points and the resistance
+  # raster, fixes common raster issues (missing CRS, NA cells), builds a gdistance
+  # transition matrix from 1/resistance (so low resistance = easy movement), then computes
+  # the least-cost path between every pair of points (gdistance::shortestPath +
+  # costDistance), keeping the cost/distance/importance of each route. Plots all corridors
+  # over the resistance map (colored by relative cost) and rasterizes them into a
+  # corridors raster; wires up the CSV/.asc/PDF downloads.
   observeEvent(input$runLCP, {
-    req(input$pointsCSV, input$resistanceRasterLCP)  
-    
+    req(input$pointsCSV, input$resistanceRasterLCP)
+
     output$lcpProgress <- renderUI({
       withProgress(message = 'Running LCP corridor analysis...', value = 0, {
         tryCatch({
@@ -5094,14 +5455,27 @@ observeEvent(input$run_analysis_btn, {
     })
   })
 
+# NOTE: this "shinyApp(ui, server)" call sits *inside* the server function's body (the
+# closing brace for `server <- function(input, output, session) { ... }` is the "}" a few
+# lines below, not this line). shinyApp() only builds/returns an app description object -
+# it doesn't start a server on its own (that requires runApp() or being returned from an
+# app.R) - so in practice this just constructs and immediately discards an unused
+# shiny.appobj every time a user's browser session starts, without visibly breaking
+# anything. It looks like a stray leftover/duplicate of the real, correctly-placed
+# shinyApp(ui = ui, server = server) call below (which is the one that actually launches
+# the app once, at script load time, after both `ui` and `server` are fully defined).
+# Left unchanged since removing it would modify existing code.
 shinyApp(ui, server)
 ###################
 
 
 
-}
+} # end of server <- function(input, output, session) { ... }
 
 # Ejecutar la aplicación
+# This is the real entry point: builds the Shiny app object from the `ui` and `server`
+# definitions above. When this script is run (e.g. via "Run App"), this actually launches
+# the EcoNicheS dashboard in a browser/viewer.
 shinyApp(ui = ui, server = server)
 
 
